@@ -706,33 +706,11 @@
     "myrelay": {
       "enabled": false,
       "id": "myrelay",
-      "npm": "@ai-sdk/openai-compatible",
+      "npm": "openai-local",
       "api": "https://relay.example.com/v1",
       "env": [
         "MYRELAY_API_KEY"
-      ],
-      "models": {
-        "relay-model-1": {
-          "id": "relay-model-1",
-          "name": "Relay Model 1",
-          "modalities": {
-            "input": [
-              "text"
-            ],
-            "output": [
-              "text"
-            ]
-          },
-          "cost": {
-            "input": 0.0,
-            "output": 0.0
-          },
-          "limit": {
-            "context": 128000,
-            "output": 4096
-          }
-        }
-      }
+      ]
     }
   }
 }
