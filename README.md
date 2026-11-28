@@ -1,0 +1,60 @@
+# llms-chat — 多厂商 AI 聊天页（NobleHost Iizinan）
+
+基于 [ServiceStack/llms](https://github.com/ServiceStack/llms) v4.0.30（`llms-py`），
+一个网页里同时用中转站和官方 API：OpenAI、Claude、Gemini、DeepSeek 等 24 个
+官方厂商 + 任意自定义 OpenAI 兼容端点（中转站），界面里下拉切换模型。
+
+已在本地实测通过（Python 3.12，包本身要求 `>=3.11` 无上限，面板的 3.13.14
+符合；唯一依赖 `aiohttp`，装完约 49 MB；首页 200、监听 0.0.0.0、自定义中转站
+出现在模型列表、聊天记录落在服务端 SQLite）。
+
+## 部署
+
+1. 新建一个 Git 仓库，把本目录的全部文件放进去（**不要**放 `llms.env`，
+   它在 `.gitignore` 里）。
+2. 面板 Iizinan → Startup → Git Repo Address 填仓库地址，启动服务器。
+   面板会装 `requirements.txt` 再跑 `app.py`。
+3. **第一次启动前**，用面板文件管理或 SFTP 传一个 `llms.env` 到服务器根目录
+   （照着 `llms.env.example` 填）。最重要的是先设管理员密码：
+   `LLMS_ADMIN_USER=admin` / `LLMS_ADMIN_PASSWORD=...`，再填 API key。
+   没设密码也能启动，但聊天页会是公开的，任何人都能花你的额度。
+4. 打开 `http://5.175.222.202:31163`，用 admin 账号登录。
+
+## 加中转站
+
+改 `llms.json` 里 `providers` 下的 `myrelay` 这一条：`api` 改成你的中转站地址
+（以 `/v1` 结尾），`models` 里写上中转站提供的模型名（`id` 是发请求时用的
+模型名，`name` 是界面显示名），`env` 保持 `MYRELAY_API_KEY` 不变。多个中转站
+就再加一条，同样的结构，`id` 换个名字、再加一个 `XXX_API_KEY`。
+
+然后把 key 写进服务器上的 `llms.env`，重启服务器。`app.py` 会在启动时自动
+把有 key 的厂商重新启用（llms.py 有个坑：启动时缺 key 的厂商会被自动禁用并
+写回配置文件，加了 key 不重启不会自己回来，这个启动壳已经处理了）。
+
+也可以直接改服务器上 `~/.llms/llms.json` 再重启，效果一样；改仓库里的文件
+则要在面板拉取更新后才生效。
+
+## 给别人用
+
+登录 admin 账号 → 右上角头像菜单 → Manage Users → Create User。
+普通用户只能选模型聊天，看不到任何 API key，聊天记录按账号隔离，
+互相看不到。注意：别人能用你启用的所有模型，花的是你的额度，
+目前没有按人限额的功能，给别人用之前只启用便宜的模型/中转站。
+
+## 聊天记录与备份
+
+v3 开始记录存在服务端 SQLite（`~/.llms/user/default/app/app.sqlite`），
+换浏览器、换设备登录同一账号都能接着聊。备份就是把服务器上的 `~/.llms`
+整个文件夹拷出来。正常重启、停止再启动都在；只有面板里点 Reinstall
+Server 重装会清空。
+
+## 故障排查
+
+- 启动日志里 `Disabled unavailable providers: xxx`：这个厂商缺 key 被自动
+ 禁用了。把 key 写进 `llms.env` 再重启，启动壳会自动重新启用。
+- 首页打不开：看面板 Console 日志，确认 `llms --serve 31163` 是否在跑，
+  以及 `llms.env` 是否传到了服务器根目录。
+- `llms is not installed`：部署时 `requirements.txt` 没装上，检查面板的
+  启动日志里 pip 那一步。
+- 界面里没有某个模型：先确认 `llms.json` 里该厂商 `enabled` 是 true，
+  再确认对应的 key 在 `llms.env` 里，重启后看日志。
