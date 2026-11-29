@@ -14,7 +14,10 @@ What it does, in order:
      llms.py's data dir is ~/.llms and survives restarts.
   3. On first boot, copies the shipped llms.json / providers.json /
      providers-extra.json into ~/.llms if they are missing, so the first
-     start needs no download from GitHub/models.dev.
+     start needs no download from GitHub/models.dev. It also syncs the
+     shipped extensions/ directory into ~/.llms/extensions/ (overwriting
+     when the shipped copy changed), so the relay admin page is
+     installed on that same boot.
   4. Self-healing provider state: llms.py disables (and saves as
      disabled) any provider whose API key is missing when the server
      starts. If you add a key later and restart, this step re-enables
@@ -91,6 +94,42 @@ def llms_home():
     if override:
         return override
     return os.path.join(ensure_home(), ".llms")
+
+
+def sync_extensions(home):
+    """Copy shipped llms.py extensions into ~/.llms/extensions/.
+
+    Overwrites when the shipped file differs, so extension updates in
+    the repo take effect on the next restart. Runs before the server
+    starts, so the extension is picked up on that same boot.
+    """
+    src_root = os.path.join(APP_DIR, "extensions")
+    if not os.path.isdir(src_root):
+        return
+    dest_root = os.path.join(home, "extensions")
+    for dirpath, _dirnames, filenames in os.walk(src_root):
+        rel_dir = os.path.relpath(dirpath, src_root)
+        for name in filenames:
+            src = os.path.join(dirpath, name)
+            dest = os.path.join(dest_root, rel_dir, name)
+            try:
+                with open(src, "rb") as f:
+                    wanted = f.read()
+            except OSError as exc:
+                log(f"WARNING: could not read shipped extension {src}: {exc}")
+                continue
+            current = None
+            if os.path.exists(dest):
+                try:
+                    with open(dest, "rb") as f:
+                        current = f.read()
+                except OSError:
+                    current = None
+            if current != wanted:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as f:
+                    f.write(wanted)
+                log(f"installed extension {os.path.join(rel_dir, name)}")
 
 
 def seed_configs(home):
@@ -199,9 +238,11 @@ def find_llms_binary():
 
 def main():
     load_env_file(os.path.join(APP_DIR, "llms.env"))
+    os.environ.setdefault("LLMS_ENV_FILE", os.path.join(APP_DIR, "llms.env"))
     home = llms_home()
     os.environ.setdefault("LLMS_HOME", home)
     seed_configs(home)
+    sync_extensions(home)
     reenable_configured_providers(home)
     bootstrap_admin(home)
 
