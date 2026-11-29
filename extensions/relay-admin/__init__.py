@@ -1,28 +1,37 @@
 """Relay admin page: manage multiple relays from the browser.
 
-Admin-only page at /relay-admin (GET shows the list + add form,
-POST saves/adds/deletes). Each relay is one provider entry in
+Admin-only page at /relay-admin. Each relay is one provider entry in
 llms.json with its API key in llms.env. Saving reloads the providers
 in the running process, so the model list updates immediately,
 without a server restart.
 
+UI reference: the relay settings UI of farion1231/cc-switch
+(UniversalProviderCard + UniversalProviderFormModal): cards with a
+protocol badge, status pill, base URL, model pills and hover actions;
+an edit form with protocol pills, an API-key eye toggle, an enable
+switch, and a read-only config preview.
+
 Which providers are managed: entries in llms.json whose ``npm`` is
-one of the two protocols below, except the built-in provider whose
-id is literally "openai-local" (the local Ollama/LMStudio entry).
+one of the protocols below, except the built-in provider whose id is
+literally "openai-local" (the local Ollama/LMStudio entry).
 
-Protocols (``npm``), the two the original project provides for
-pointing at any OpenAI-compatible endpoint:
-- ``openai-local``: model list is auto-discovered from the relay's
-  GET /v1/models -- unless models are pinned in the form, in which
-  case only the pinned ones are used (llms.py only auto-discovers
-  when the provider has no models defined).
-- ``@ai-sdk/openai-compatible``: no auto-discovery; the model list
-  must be filled in by hand (at least one model).
+Protocols (``npm``) -- the original project's options for pointing
+at a relay endpoint:
+- ``openai-local``: OpenAI-compatible, model list auto-discovered
+  from the relay's GET /v1/models -- unless models are pinned in the
+  form, in which case only the pinned ones are used (llms.py only
+  auto-discovers when the provider has no models defined).
+- ``@ai-sdk/openai-compatible``: OpenAI-compatible, no
+  auto-discovery; the model list must be filled in by hand.
+- ``@ai-sdk/anthropic``: Anthropic Messages API (POST {api}/messages,
+  x-api-key auth). The relay must speak the Anthropic Messages
+  protocol; models are filled in by hand. (The Google provider in
+  llms.py hardcodes generativelanguage.googleapis.com for chat, so
+  it cannot point at a relay and is not offered.)
 
-Per-relay settings exposed here (all real llms.json provider
-fields; the remaining OpenAI call parameters like top_p or
-max_tokens are per-chat settings in the chat UI, not per-relay
-config):
+Per-relay settings (all real llms.json provider fields; the remaining
+OpenAI call parameters like top_p or max_tokens are per-chat settings
+in the chat UI, not per-relay config):
 - name: display name shown in the model picker (optional)
 - npm: protocol, see above
 - api: Base URL, generally ending in /v1
@@ -30,6 +39,7 @@ config):
 - models: model ids, one per line
 - include_models / exclude_models: regex filters on model ids
 - temperature: the provider's default temperature (optional)
+- notes: a free-form note, kept in the entry (optional)
 - enabled
 
 Permission model: every request must come from a logged-in user whose
@@ -63,14 +73,32 @@ from aiohttp import web
 _main = importlib.import_module("llms.main")
 
 PROTOCOLS = {
-    "openai-local": "openai-local（自动发现模型）",
-    "openai-compatible": "@ai-sdk/openai-compatible（手动填模型）",
+    "openai-local": {
+        "npm": "openai-local",
+        "label": "OpenAI · 自动发现",
+        "desc": "调中转站的 /v1/models 自动拉模型",
+        "api_hint": "https://relay.example.com/v1",
+        "models_required": False,
+        "models_hint": "留空自动发现，填了只用填的",
+    },
+    "openai-compatible": {
+        "npm": "@ai-sdk/openai-compatible",
+        "label": "OpenAI · 手动填模型",
+        "desc": "不自动发现，模型必须手动填",
+        "api_hint": "https://relay.example.com/v1",
+        "models_required": True,
+        "models_hint": "必须填，一行一个",
+    },
+    "anthropic": {
+        "npm": "@ai-sdk/anthropic",
+        "label": "Anthropic Messages",
+        "desc": "走 Anthropic Messages 协议（POST /v1/messages），模型手动填",
+        "api_hint": "https://relay.example.com/v1",
+        "models_required": True,
+        "models_hint": "必须填，比如 claude-sonnet-4-20250514",
+    },
 }
-# The npm values above, keyed by the short id used in the form.
-PROTOCOL_NPM = {
-    "openai-local": "openai-local",
-    "openai-compatible": "@ai-sdk/openai-compatible",
-}
+PROTOCOL_NPM = {short: p["npm"] for short, p in PROTOCOLS.items()}
 BUILTIN_LOCAL_ID = "openai-local"
 
 RANDOMUUID_POLYFILL = """<script>
@@ -91,6 +119,54 @@ RANDOMUUID_POLYFILL = """<script>
         };
     }
 })();
+</script>"""
+
+PAGE_JS = """<script>
+function toggleEdit(id) {
+    var f = document.getElementById('edit-' + id);
+    if (f) f.classList.toggle('hidden');
+}
+function toggleAdd() {
+    var f = document.getElementById('add-form');
+    if (f) f.classList.toggle('hidden');
+}
+function toggleKey(btn) {
+    var input = btn.parentElement.querySelector('input');
+    if (!input) return;
+    if (input.type === 'password') { input.type = 'text'; btn.textContent = '隐藏'; }
+    else { input.type = 'password'; btn.textContent = '显示'; }
+}
+function pickProtocol(form, short) {
+    form.querySelector('input[name="protocol"]').value = short;
+    form.querySelectorAll('.pill').forEach(function (b) {
+        b.classList.toggle('selected', b.dataset.protocol === short);
+    });
+    var hint = form.querySelector('.models-hint');
+    var pills = {__PILLS_JSON__};
+    if (hint && pills[short]) hint.textContent = pills[short];
+    var models = form.querySelector('textarea[name="models"]');
+    if (models && pills[short]) models.placeholder = pills[short];
+}
+function duplicateRelay(id) {
+    var card = document.getElementById('card-' + id);
+    var add = document.getElementById('add-form');
+    if (!card || !add) return;
+    var get = function (name) {
+        var el = card.querySelector('[data-field="' + name + '"]');
+        return el ? el.textContent : '';
+    };
+    add.querySelector('input[name="name"]').value = (get('slug') || id) + '-copy';
+    add.querySelector('input[name="display_name"]').value = get('display_name');
+    add.querySelector('input[name="base_url"]').value = get('api');
+    add.querySelector('textarea[name="models"]').value = get('models');
+    add.querySelector('input[name="include_models"]').value = get('include_models');
+    add.querySelector('input[name="exclude_models"]').value = get('exclude_models');
+    add.querySelector('input[name="temperature"]').value = get('temperature');
+    add.querySelector('input[name="notes"]').value = get('notes');
+    pickProtocol(add, get('protocol') || 'openai-local');
+    add.classList.remove('hidden');
+    add.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
 </script>"""
 
 
@@ -199,12 +275,44 @@ def _models_text(entry):
     return ""
 
 
-def _protocol_options(selected):
+def _esc(value):
+    return html.escape(value or "", quote=True)
+
+
+def _protocol_pills(form_id, selected):
     out = []
-    for short, label in PROTOCOLS.items():
+    for short, p in PROTOCOLS.items():
         sel = " selected" if short == selected else ""
-        out.append(f'<option value="{short}"{sel}>{html.escape(label)}</option>')
+        out.append(
+            f'<button type="button" class="pill{sel}" data-protocol="{short}" '
+            f'onclick="pickProtocol(document.getElementById(\'{form_id}\'), \'{short}\')" '
+            f'title="{_esc(p["desc"])}">{_esc(p["label"])}</button>'
+        )
     return "".join(out)
+
+
+def _model_pills(models, limit=8):
+    if models is None:
+        return '<span class="muted">未启用</span>'
+    if not models:
+        return '<span class="muted">暂无模型</span>'
+    shown = models[:limit]
+    pills = "".join(f'<span class="model-pill">{html.escape(m)}</span>' for m in shown)
+    if len(models) > limit:
+        pills += f'<span class="model-pill more">+{len(models) - limit} 更多</span>'
+    return pills
+
+
+def _config_preview(entry):
+    shown = {k: v for k, v in entry.items() if k != "models" or v}
+    return html.escape(json.dumps(shown, indent=2, ensure_ascii=False))
+
+
+def _svg_globe():
+    return ('<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+            'stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/>'
+            '<path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>'
+            "</svg>")
 
 
 def _relay_card(relay_id, entry):
@@ -212,105 +320,228 @@ def _relay_card(relay_id, entry):
     enabled = bool(entry.get("enabled"))
     has_key, last4 = _key_status(entry, relay_id)
     models = _models_for(relay_id)
-    if models is None:
-        model_html = "<li>（未启用）</li>"
-    elif models:
-        model_html = "".join(f"<li>{html.escape(m)}</li>" for m in models)
-    else:
-        model_html = "<li>（暂无模型：检查协议、Base URL 和 Key，或中转站是否实现了 /v1/models）</li>"
-    key_note = f"已设置（…{html.escape(last4)}）" if has_key else "未设置"
     protocol = _protocol_of(entry)
-    name = entry.get("name", "")
+    pinfo = PROTOCOLS[protocol]
+    display = entry.get("name") or relay_id
+    slug = relay_id[6:] if relay_id.startswith("relay-") else relay_id
+    notes = entry.get("notes", "")
     temperature = entry.get("temperature")
     temp_value = "" if temperature is None else str(temperature)
+    status = (
+        '<span class="badge on">已启用</span>' if enabled
+        else '<span class="badge off">未启用</span>'
+    )
+    key_note = f"已设置（…{html.escape(last4)}）" if has_key else "未设置"
+    # Hidden data for the duplicate button (plain text, never the key).
+    data = "".join([
+        f'<span data-field="slug" class="hidden-data">{html.escape(slug)}</span>',
+        f'<span data-field="display_name" class="hidden-data">{html.escape(entry.get("name") or "")}</span>',
+        f'<span data-field="api" class="hidden-data">{html.escape(api)}</span>',
+        f'<span data-field="models" class="hidden-data">{html.escape(_models_text(entry))}</span>',
+        f'<span data-field="include_models" class="hidden-data">{html.escape(entry.get("include_models") or "")}</span>',
+        f'<span data-field="exclude_models" class="hidden-data">{html.escape(entry.get("exclude_models") or "")}</span>',
+        f'<span data-field="temperature" class="hidden-data">{html.escape(temp_value)}</span>',
+        f'<span data-field="notes" class="hidden-data">{html.escape(notes)}</span>',
+        f'<span data-field="protocol" class="hidden-data">{protocol}</span>',
+    ])
+    notes_html = f'<p class="notes">{html.escape(notes)}</p>' if notes else ""
     return f"""
-<form method="post" action="/relay-admin" class="card">
-<input type="hidden" name="action" value="save">
-<input type="hidden" name="id" value="{html.escape(relay_id, quote=True)}">
-<h2>{html.escape(relay_id)}</h2>
-<label>协议</label>
-<select name="protocol">{_protocol_options(protocol)}</select>
-<label>显示名称（可选，模型下拉里显示的名字）</label>
-<input type="text" name="display_name" value="{html.escape(name, quote=True)}" placeholder="默认用 ID">
-<label>Base URL</label>
-<input type="text" name="base_url" value="{html.escape(api, quote=True)}" placeholder="https://relay.example.com/v1">
-<label>API Key（{key_note}）</label>
-<input type="password" name="api_key" value="" placeholder="留空表示不改">
-<label>模型（一行一个）</label>
-<textarea name="models" rows="3" placeholder="openai-local：留空自动发现，填了只用这些；&#10;openai-compatible：必须填">{html.escape(_models_text(entry))}</textarea>
-<label>只要这些模型（正则，可选）</label>
-<input type="text" name="include_models" value="{html.escape(entry.get('include_models') or '', quote=True)}" placeholder="比如 ^gpt-">
-<label>排除这些模型（正则，可选）</label>
-<input type="text" name="exclude_models" value="{html.escape(entry.get('exclude_models') or '', quote=True)}" placeholder="比如 -mini$">
-<label>默认温度（可选，0–2）</label>
-<input type="text" name="temperature" value="{html.escape(temp_value, quote=True)}" placeholder="留空用默认">
-<label><input type="checkbox" name="enabled" value="1" {"checked" if enabled else ""}> 启用</label>
-<p class="muted">当前模型：</p>
-<ul>{model_html}</ul>
-<button type="submit">保存修改</button>
-<button type="submit" name="action" value="delete" class="danger"
-  onclick="return confirm('确定删除中转站 {html.escape(relay_id)} 吗？它的 Key 也会从 llms.env 里删掉。')">删除</button>
-</form>"""
+<div class="card" id="card-{_esc(relay_id)}">
+  {data}
+  <div class="card-head">
+    <div>
+      <div class="card-title">{html.escape(display)} {status}</div>
+      <div class="card-sub">{_esc(relay_id)} · {_esc(pinfo["label"])}</div>
+    </div>
+    <div class="card-actions">
+      <button type="button" class="btn ghost" onclick="toggleEdit('{_esc(relay_id)}')">编辑</button>
+      <button type="button" class="btn ghost" onclick="duplicateRelay('{_esc(relay_id)}')">复制</button>
+      <button type="button" class="btn ghost danger-text" onclick="if (confirm('确定删除中转站 {_esc(relay_id)} 吗？它的 Key 也会从 llms.env 里删掉。')) document.getElementById('del-{_esc(relay_id)}').submit();">删除</button>
+    </div>
+  </div>
+  <div class="card-body">
+    <div class="url-line"><span class="url-icon">{_svg_globe()}</span><span class="truncate">{html.escape(api) if api else "（未填地址）"}</span></div>
+    <div class="pills">{_model_pills(models)}</div>
+    <div class="meta">Key：{key_note}</div>
+    {notes_html}
+  </div>
+  <form id="del-{_esc(relay_id)}" method="post" action="/relay-admin" style="display:none">
+    <input type="hidden" name="action" value="delete">
+    <input type="hidden" name="id" value="{_esc(relay_id)}">
+  </form>
+  <form id="edit-{_esc(relay_id)}" method="post" action="/relay-admin" class="edit-form hidden">
+    <input type="hidden" name="action" value="save">
+    <input type="hidden" name="id" value="{_esc(relay_id)}">
+    <input type="hidden" name="protocol" value="{protocol}">
+    <div class="section">
+      <label>协议</label>
+      <div class="pill-row">{_protocol_pills(f"edit-{_esc(relay_id)}", protocol)}</div>
+      <p class="hint">{_esc(pinfo["desc"])}</p>
+    </div>
+    <div class="grid-2">
+      <div><label>显示名称（可选）</label>
+      <input type="text" name="display_name" value="{_esc(entry.get("name") or "")}" placeholder="默认用 ID"></div>
+      <div><label>默认温度（可选，0–2）</label>
+      <input type="text" name="temperature" value="{_esc(temp_value)}" placeholder="留空用默认"></div>
+    </div>
+    <div><label>Base URL</label>
+    <input type="text" name="base_url" value="{_esc(api)}" placeholder="{_esc(pinfo["api_hint"])}"></div>
+    <div><label>API Key（{key_note}）</label>
+    <div class="key-wrap"><input type="password" name="api_key" value="" placeholder="留空表示不改"><button type="button" class="btn ghost eye" onclick="toggleKey(this)">显示</button></div></div>
+    <div><label>模型（一行一个）</label>
+    <textarea name="models" rows="3" placeholder="{_esc(pinfo["models_hint"])}">{html.escape(_models_text(entry))}</textarea>
+    <p class="hint models-hint">{_esc(pinfo["models_hint"])}</p></div>
+    <div class="grid-2">
+      <div><label>只要这些模型（正则，可选）</label>
+      <input type="text" name="include_models" value="{_esc(entry.get("include_models") or "")}" placeholder="比如 ^gpt-"></div>
+      <div><label>排除这些模型（正则，可选）</label>
+      <input type="text" name="exclude_models" value="{_esc(entry.get("exclude_models") or "")}" placeholder="比如 -mini$"></div>
+    </div>
+    <div><label>备注（可选）</label>
+    <input type="text" name="notes" value="{_esc(notes)}" placeholder="比如：主用，便宜，备用"></div>
+    <div class="switch-row"><span>启用这个中转站</span>
+    <label class="switch"><input type="checkbox" name="enabled" value="1" {"checked" if enabled else ""}><span class="slider"></span></label></div>
+    <details class="preview"><summary>保存的配置预览</summary><pre>{_config_preview(entry)}</pre></details>
+    <div class="form-actions">
+      <button type="submit" class="btn primary">保存修改</button>
+      <button type="button" class="btn ghost" onclick="toggleEdit('{_esc(relay_id)}')">取消</button>
+    </div>
+  </form>
+</div>"""
 
 
-def _add_form():
+def _add_form(open_by_default=False):
+    hidden = "" if open_by_default else " hidden"
     return f"""
-<h2>添加中转站</h2>
-<form method="post" action="/relay-admin" class="card">
-<input type="hidden" name="action" value="add">
-<label>名称（比如 newapi，会变成 relay-newapi）</label>
-<input type="text" name="name" value="" placeholder="newapi">
-<label>协议</label>
-<select name="protocol">{_protocol_options("openai-local")}</select>
-<label>显示名称（可选）</label>
-<input type="text" name="display_name" value="" placeholder="默认用 ID">
-<label>Base URL</label>
-<input type="text" name="base_url" value="" placeholder="https://relay.example.com/v1">
-<p class="muted">中转站的 OpenAI 兼容地址，一般以 /v1 结尾。</p>
-<label>API Key</label>
-<input type="password" name="api_key" value="">
-<label>模型（一行一个）</label>
-<textarea name="models" rows="3" placeholder="openai-local：留空自动发现；&#10;openai-compatible：必须填"></textarea>
-<label>只要这些模型（正则，可选）</label>
-<input type="text" name="include_models" value="" placeholder="比如 ^gpt-">
-<label>排除这些模型（正则，可选）</label>
-<input type="text" name="exclude_models" value="" placeholder="比如 -mini$">
-<label>默认温度（可选，0–2）</label>
-<input type="text" name="temperature" value="" placeholder="留空用默认">
-<label><input type="checkbox" name="enabled" value="1" checked> 启用</label>
-<button type="submit">添加</button>
-</form>"""
+<div class="add-wrap">
+  <button type="button" class="btn primary big" onclick="toggleAdd()">＋ 添加中转站</button>
+  <form id="add-form" method="post" action="/relay-admin" class="card edit-form{hidden}">
+    <input type="hidden" name="action" value="add">
+    <input type="hidden" name="protocol" value="openai-local">
+    <h2>添加中转站</h2>
+    <div class="section">
+      <label>协议</label>
+      <div class="pill-row">{_protocol_pills("add-form", "openai-local")}</div>
+      <p class="hint">OpenAI 协议走 /v1/chat/completions；Anthropic 协议走 /v1/messages。</p>
+    </div>
+    <div class="grid-2">
+      <div><label>名称（比如 newapi，会变成 relay-newapi）</label>
+      <input type="text" name="name" value="" placeholder="newapi"></div>
+      <div><label>显示名称（可选）</label>
+      <input type="text" name="display_name" value="" placeholder="默认用 ID"></div>
+    </div>
+    <div><label>Base URL</label>
+    <input type="text" name="base_url" value="" placeholder="https://relay.example.com/v1"></div>
+    <div><label>API Key</label>
+    <div class="key-wrap"><input type="password" name="api_key" value=""><button type="button" class="btn ghost eye" onclick="toggleKey(this)">显示</button></div></div>
+    <div><label>模型（一行一个）</label>
+    <textarea name="models" rows="3" placeholder="留空自动发现，填了只用填的"></textarea>
+    <p class="hint models-hint">留空自动发现，填了只用填的</p></div>
+    <div class="grid-2">
+      <div><label>只要这些模型（正则，可选）</label>
+      <input type="text" name="include_models" value="" placeholder="比如 ^gpt-"></div>
+      <div><label>排除这些模型（正则，可选）</label>
+      <input type="text" name="exclude_models" value="" placeholder="比如 -mini$"></div>
+    </div>
+    <div class="grid-2">
+      <div><label>默认温度（可选，0–2）</label>
+      <input type="text" name="temperature" value="" placeholder="留空用默认"></div>
+      <div><label>备注（可选）</label>
+      <input type="text" name="notes" value="" placeholder="比如：主用，便宜，备用"></div>
+    </div>
+    <div class="switch-row"><span>启用这个中转站</span>
+    <label class="switch"><input type="checkbox" name="enabled" value="1" checked><span class="slider"></span></label></div>
+    <div class="form-actions">
+      <button type="submit" class="btn primary">添加</button>
+      <button type="button" class="btn ghost" onclick="toggleAdd()">取消</button>
+    </div>
+  </form>
+</div>"""
 
 
 def _page(message="", ok=True):
-    cards = "".join(_relay_card(rid, entry) for rid, entry in _relays().items())
+    relays = _relays()
+    cards = "".join(_relay_card(rid, entry) for rid, entry in relays.items())
     if not cards:
-        cards = "<p>还没有中转站，在下面添加一个。</p>"
+        cards = "<p class=\"muted\">还没有中转站，在下面添加一个。</p>"
     banner = (
         f'<p class="{"ok" if ok else "err"}">{html.escape(message)}</p>' if message else ""
     )
+    pills_json = html.escape(json.dumps({s: p["models_hint"] for s, p in PROTOCOLS.items()}), quote=True)
+    js = PAGE_JS.replace("__PILLS_JSON__", pills_json)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>中转站设置</title>
 <style>
-body{{font-family:system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;color:#222}}
-.card{{border:1px solid #ddd;border-radius:8px;padding:16px;margin:16px 0}}
-label{{display:block;margin:12px 0 4px;font-weight:600}}
-input[type=text],input[type=password],select,textarea{{width:100%;padding:8px;box-sizing:border-box}}
-textarea{{font-family:inherit}}
-button{{margin-top:12px;padding:8px 18px;cursor:pointer}}
-button.danger{{background:#fce8e6;border:1px solid #e0a9a5}}
-.ok{{background:#e6f4ea;padding:10px}}.err{{background:#fce8e6;padding:10px}}
-.muted{{color:#666;font-size:14px}}ul{{line-height:1.8}}
-h2{{margin:0 0 4px}}
+:root{{--bg:#f7f7f8;--card:#fff;--text:#1f2937;--muted:#6b7280;--border:#e5e7eb;--accent:#2563eb;--accent-soft:#dbeafe;--green:#15803d;--green-soft:#dcfce7;--red:#b91c1c;--red-soft:#fee2e2;--input-bg:#fff}}
+@media (prefers-color-scheme: dark){{:root{{--bg:#111827;--card:#1f2937;--text:#f3f4f6;--muted:#9ca3af;--border:#374151;--accent:#60a5fa;--accent-soft:#1e3a5f;--green:#4ade80;--green-soft:#14532d;--red:#f87171;--red-soft:#7f1d1d;--input-bg:#111827}}}}
+*{{box-sizing:border-box}}
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:0 auto;padding:24px 16px 48px;background:var(--bg);color:var(--text)}}
+h1{{font-size:22px;margin:0 0 4px}}h2{{font-size:17px;margin:0 0 8px}}
+.muted{{color:var(--muted);font-size:14px;line-height:1.6}}
+.hidden{{display:none!important}}.hidden-data{{display:none}}
+.topbar{{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}}
+.topbar a{{color:var(--accent);text-decoration:none;font-size:14px}}
+.ok{{background:var(--green-soft);color:var(--green);padding:10px 12px;border-radius:8px}}
+.err{{background:var(--red-soft);color:var(--red);padding:10px 12px;border-radius:8px}}
+.card{{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:16px 0;box-shadow:0 1px 2px rgba(0,0,0,.05)}}
+.card:hover{{border-color:var(--accent)}}
+.card-head{{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}}
+.card-title{{font-weight:700;font-size:16px}}
+.card-sub{{color:var(--muted);font-size:13px;margin-top:2px}}
+.card-actions{{display:flex;gap:6px;flex-shrink:0}}
+.card-body{{margin-top:12px}}
+.url-line{{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:14px}}
+.url-icon{{display:inline-flex;color:var(--muted)}}
+.truncate{{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.pills{{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}}
+.model-pill{{background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}}
+.model-pill.more{{background:transparent;border:1px solid var(--border);color:var(--muted)}}
+.meta{{color:var(--muted);font-size:13px}}
+.notes{{color:var(--muted);font-size:13px;margin:6px 0 0}}
+.badge{{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600;margin-left:6px;vertical-align:1px}}
+.badge.on{{background:var(--green-soft);color:var(--green)}}
+.badge.off{{background:var(--border);color:var(--muted)}}
+.btn{{padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text);cursor:pointer;font-size:14px}}
+.btn.primary{{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}}
+.btn.big{{padding:10px 20px;font-size:15px}}
+.btn.ghost{{background:transparent}}
+.btn.danger-text{{color:var(--red)}}
+.btn:disabled{{opacity:.5;cursor:default}}
+label{{display:block;margin:14px 0 4px;font-weight:600;font-size:14px}}
+input[type=text],input[type=password],select,textarea{{width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);color:var(--text);font-size:14px;font-family:inherit}}
+textarea{{resize:vertical}}
+.key-wrap{{display:flex;gap:6px}}
+.key-wrap input{{flex:1}}
+.eye{{flex-shrink:0}}
+.hint{{color:var(--muted);font-size:13px;margin:4px 0 0}}
+.pill-row{{display:flex;flex-wrap:wrap;gap:8px}}
+.pill{{padding:8px 14px;border-radius:10px;border:1px solid var(--border);background:var(--card);color:var(--text);cursor:pointer;font-size:13px;font-weight:500}}
+.pill.selected{{background:var(--accent);border-color:var(--accent);color:#fff}}
+.grid-2{{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}}
+@media (max-width:560px){{.grid-2{{grid-template-columns:1fr}}}}
+.section{{margin-top:4px}}
+.edit-form{{margin-top:16px;border-top:1px solid var(--border);padding-top:4px}}
+.switch-row{{display:flex;justify-content:space-between;align-items:center;margin:16px 0 4px;font-weight:600;font-size:14px}}
+.switch{{position:relative;display:inline-block;width:44px;height:24px;flex-shrink:0}}
+.switch input{{opacity:0;width:0;height:0}}
+.slider{{position:absolute;inset:0;background:#cbd5e1;border-radius:999px;transition:.2s;cursor:pointer}}
+.slider:before{{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}}
+.switch input:checked + .slider{{background:var(--accent)}}
+.switch input:checked + .slider:before{{transform:translateX(20px)}}
+.preview{{margin-top:14px}}
+.preview summary{{cursor:pointer;color:var(--muted);font-size:13px}}
+.preview pre{{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px;overflow:auto;max-height:220px}}
+.form-actions{{display:flex;gap:8px;margin-top:16px}}
+.add-wrap{{margin-top:8px}}
 </style></head><body>
-<h1>中转站设置</h1>
-<p class="muted">仅管理员可见。改完点保存立即生效，不用重启服务器；Key 只存在服务器上的 llms.env 里，页面上永远不显示完整内容。两种协议：openai-local 会调中转站的 /v1/models 自动发现模型（模型框留空；填了就只用填的）；openai-compatible 不自动发现，模型必须手动填。</p>
+<div class="topbar"><h1>中转站设置</h1><span><a href="/">← 回到聊天</a> · <a href="/settings">设置</a></span></div>
+<p class="muted">仅管理员可见。改完点保存立即生效，不用重启服务器；Key 只存在服务器上的 llms.env 里，页面上永远不显示完整内容。OpenAI 协议走 /v1/chat/completions，Anthropic 协议走 /v1/messages。</p>
 {banner}
 {cards}
-{_add_form()}
-<p><a href="/">← 回到聊天</a> · <a href="/settings">设置</a></p>
+{_add_form(open_by_default=not relays)}
+{js}
 </body></html>"""
 
 
@@ -380,8 +611,9 @@ def _apply_common_fields(entry, relay_id, form):
     if base_url is None:
         return "Base URL 不对，要以 http:// 或 https:// 开头。"
     display_name = (form.get("display_name") or "").strip()
+    notes = (form.get("notes") or "").strip()
     model_ids = _parse_models(form.get("models"))
-    if protocol == "openai-compatible" and not model_ids:
+    if PROTOCOLS[protocol]["models_required"] and not model_ids:
         return "这个协议不会自动发现模型，模型至少要填一个。"
     include_models, err = _valid_regex(form.get("include_models"), "只要这些模型")
     if err:
@@ -400,6 +632,10 @@ def _apply_common_fields(entry, relay_id, form):
         entry["name"] = display_name
     else:
         entry.pop("name", None)
+    if notes:
+        entry["notes"] = notes
+    else:
+        entry.pop("notes", None)
     if model_ids:
         entry["models"] = {mid: {"id": mid, "name": mid} for mid in model_ids}
     else:
