@@ -677,8 +677,20 @@ def install(ctx):
         if denied is not None:
             return denied
         origin = request.headers.get("Origin")
-        if origin and urlparse(origin).netloc != request.host:
-            return web.Response(status=403, text="Origin 不匹配", content_type="text/html")
+        if origin:
+            # Behind a reverse proxy (e.g. Vercel rewrites in front of this
+            # server) the Host header is the origin's own host:port, while
+            # the browser's Origin is the public domain. Vercel forwards
+            # the public host in X-Forwarded-Host, so accept the Origin
+            # when it matches either. The Origin header itself is set by
+            # the browser and cannot be forged by a cross-site page, so
+            # this keeps the CSRF check sound.
+            allowed_hosts = {request.host}
+            forwarded_host = request.headers.get("X-Forwarded-Host")
+            if forwarded_host:
+                allowed_hosts.add(forwarded_host.strip())
+            if urlparse(origin).netloc not in allowed_hosts:
+                return web.Response(status=403, text="Origin 不匹配", content_type="text/html")
         try:
             form = await request.post()
         except Exception:
