@@ -142,7 +142,7 @@ function pickProtocol(form, short) {
         b.classList.toggle('selected', b.dataset.protocol === short);
     });
     var hint = form.querySelector('.models-hint');
-    var pills = {__PILLS_JSON__};
+    var pills = __PILLS_JSON__;
     if (hint && pills[short]) hint.textContent = pills[short];
     var models = form.querySelector('textarea[name="models"]');
     if (models && pills[short]) models.placeholder = pills[short];
@@ -467,7 +467,13 @@ def _page(message="", ok=True):
     banner = (
         f'<p class="{"ok" if ok else "err"}">{html.escape(message)}</p>' if message else ""
     )
-    pills_json = html.escape(json.dumps({s: p["models_hint"] for s, p in PROTOCOLS.items()}), quote=True)
+    # NOTE: this JSON goes inside a <script> block, so it must NOT be
+    # html.escape()d -- entities like &quot; are not decoded in script
+    # content and would break the whole script (every onclick handler
+    # then reports "is not defined"). Only guard against </script>.
+    pills_json = json.dumps(
+        {s: p["models_hint"] for s, p in PROTOCOLS.items()}, ensure_ascii=False
+    ).replace("</", "<\\/")
     js = PAGE_JS.replace("__PILLS_JSON__", pills_json)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
